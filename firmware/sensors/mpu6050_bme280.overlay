@@ -1,0 +1,28 @@
+/*
+ * Two low-cost breakout modules on the Arduino header:
+ * MPU6050 (IMU) and BME280 (temperature, humidity). SCL = D15, SDA = D14, 3V3, GND.
+ */
+/ {
+	aliases {
+		imu0 = &imu_mpu6050;
+		env0 = &env_bme280;
+	};
+};
+
+&arduino_i2c {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	imu_mpu6050: mpu6050@68 {
+		compatible = "invensense,mpu6050";
+		reg = <0x68>;
+		accel-fs = <8>;
+		gyro-fs = <1000>;
+		smplrt-div = <7>;
+	};
+
+	env_bme280: bme280@76 {
+		compatible = "bosch,bme280";
+		reg = <0x76>; /* some modules use 0x77 */
+	};
+};

@@ -1,0 +1,32 @@
+/*
+ * ST X-NUCLEO-IKS4A1 shield: LSM6DSV16X (IMU) and SHT40 (temperature, humidity).
+ * Jumpers for "standard mode": J4 1-2 and 11-12, J5 1-2 and 11-12.
+ */
+#include <zephyr/dt-bindings/sensor/lsm6dsv16x.h>
+
+/ {
+	aliases {
+		imu0 = &imu_lsm6dsv16x;
+		env0 = &env_sht40;
+	};
+};
+
+&arduino_i2c {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	imu_lsm6dsv16x: lsm6dsv16x@6b {
+		compatible = "st,lsm6dsv16x";
+		reg = <0x6b>;
+		accel-range = <LSM6DSV16X_DT_FS_8G>;
+		accel-odr = <LSM6DSVXXX_DT_ODR_AT_120Hz>;
+		gyro-range = <LSM6DSV16X_DT_FS_1000DPS>;
+		gyro-odr = <LSM6DSVXXX_DT_ODR_AT_120Hz>;
+	};
+
+	env_sht40: sht4x@44 {
+		compatible = "sensirion,sht4x";
+		reg = <0x44>;
+		repeatability = <2>;
+	};
+};

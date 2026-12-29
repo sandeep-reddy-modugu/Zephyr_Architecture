@@ -1,0 +1,45 @@
+mainmenu "Motion node"
+
+config NODE_BROKER
+	string "MQTT broker address (IP or host name)"
+	default "192.168.1.100"
+	help
+	  Only the default. Change it on a running node with "node broker <address>".
+
+config NODE_BROKER_PORT
+	int "MQTT broker port"
+	default 1883
+
+config NODE_TOPIC
+	string "Base topic, same as in the dashboard"
+	default "sensors"
+
+config NODE_STATIC_IP
+	string "Fixed IP address of the node; empty = DHCP"
+	default ""
+	help
+	  Set this when the board is plugged straight into a PC, where no router hands out addresses.
+
+config NODE_STREAM_RAW
+	bool "Publish every IMU sample on <base>/raw, to record training data"
+
+config NODE_MAX_PAYLOAD
+	int "Largest MQTT payload"
+	default 640 if NODE_STREAM_RAW
+	default 128
+
+config NODE_REAL_SENSORS
+	bool
+	default y if !NODE_SIM_SENSORS
+	select SENSOR
+	select I2C
+
+config NODE_SIM_SENSORS
+	bool "Simulated sensors"
+
+config NODE_SIM_JOLT_PERIOD
+	int "Seconds between simulated jolts, 0 = only on button press"
+	default 15
+	depends on NODE_SIM_SENSORS
+
+source "Kconfig.zephyr"

@@ -1,0 +1,28 @@
+# West workspace. zephyr/ and modules/ are git submodules, so they are not ignored.
+/.west/
+/bootloader/
+/tools/
+
+# Build output
+/build*/
+twister-out*/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Sensor recordings from ml/capture.py
+/ml/data/
+
+# Local settings and secrets
+/.vscode/
+.env
+*.local.conf
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~

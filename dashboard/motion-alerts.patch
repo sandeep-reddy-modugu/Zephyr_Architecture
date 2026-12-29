@@ -1,0 +1,197 @@
+diff --git a/Main.qml b/Main.qml
+index c204354..0ee507f 100644
+--- a/Main.qml
++++ b/Main.qml
+@@ -34,6 +34,10 @@ ApplicationWindow {
+         port: parseInt(portField.text)
+         baseTopic: topicField.text
+         Component.onCompleted: connectToBroker()
++        onMotionDetected: confidence => {
++            motionBanner.confidence = confidence
++            motionTimer.restart()
++        }
+     }
+ 
+     Rectangle {
+@@ -70,6 +74,34 @@ ApplicationWindow {
+             }
+         }
+ 
++        // Movement alert: red for 5 s after each event, then a quiet summary
++        Rectangle {
++            id: motionBanner
++            property real confidence: 0
++            readonly property bool active: motionTimer.running
++            Layout.fillWidth: true
++            implicitHeight: 40
++            radius: 8
++            color: active ? "#c0392b" : window.cardColor
++            Timer { id: motionTimer; interval: 5000 }
++            Label {
++                anchors.fill: parent
++                anchors.leftMargin: 12
++                verticalAlignment: Text.AlignVCenter
++                elide: Text.ElideRight
++                color: motionBanner.active ? "#ffffff" : window.mutedColor
++                font.bold: motionBanner.active
++                text: {
++                    if (hub.motionCount === 0)
++                        return qsTr("No movement detected")
++                    const at = Qt.formatTime(hub.lastMotion, "hh:mm:ss")
++                    return motionBanner.active
++                            ? qsTr("Movement detected at %1 (confidence %2%)").arg(at).arg(Math.round(motionBanner.confidence * 100))
++                            : qsTr("Last movement at %1 · %2 since start").arg(at).arg(hub.motionCount)
++                }
++            }
++        }
++
+         // Latest value tiles
+         GridLayout {
+             Layout.fillWidth: true
+diff --git a/README.md b/README.md
+index 45d7e03..f9d3891 100644
+--- a/README.md
++++ b/README.md
+@@ -14,6 +14,7 @@ With base topic `sensors` (editable in the UI):
+ | `sensors/temperature` | `23.5` or `{"temperature": 23.5}` (or `{"value": 23.5}`)       |
+ | `sensors/humidity`    | `48.2` or `{"humidity": 48.2}` (or `{"value": 48.2}`)          |
+ | `sensors/gyro`        | `{"x":1,"y":2,"z":3}`, `[1,2,3]` or `1,2,3`                    |
++| `sensors/motion`      | `{"event":"movement_detected","confidence":0.97}` (alert banner) |
+ 
+ Samples are timestamped on arrival. Once 1024 samples are stored, the oldest is dropped.
+ 
+diff --git a/sensorhub.cpp b/sensorhub.cpp
+index f0eb35f..831d2d8 100644
+--- a/sensorhub.cpp
++++ b/sensorhub.cpp
+@@ -1,6 +1,8 @@
+ #include "sensorhub.h"
+ 
+ #include <QDateTime>
++#include <QJsonDocument>
++#include <QJsonObject>
+ 
+ SensorHub::SensorHub(QObject *parent)
+     : QObject(parent)
+@@ -96,10 +98,14 @@ void SensorHub::disconnectFromBroker()
+ 
+ void SensorHub::subscribeAll()
+ {
+-    for (SensorChannel *channel : std::as_const(m_channels)) {
+-        QMqttSubscription *sub = m_client.subscribe(QMqttTopicFilter(channel->topic()), 0);
++    QStringList topics;
++    for (SensorChannel *channel : std::as_const(m_channels))
++        topics << channel->topic();
++    topics << motionTopic();
++    for (const QString &topic : std::as_const(topics)) {
++        QMqttSubscription *sub = m_client.subscribe(QMqttTopicFilter(topic), 0);
+         if (!sub) {
+-            setStatus(tr("Subscribe failed: %1").arg(channel->topic()));
++            setStatus(tr("Subscribe failed: %1").arg(topic));
+             continue;
+         }
+         m_subscriptions.append(sub);
+@@ -115,6 +121,10 @@ void SensorHub::unsubscribeAll()
+ 
+ void SensorHub::handleMessage(const QByteArray &payload, const QMqttTopicName &topic)
+ {
++    if (topic.name() == motionTopic()) {
++        handleMotion(payload);
++        return;
++    }
+     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+     for (SensorChannel *channel : std::as_const(m_channels)) {
+         if (QMqttTopicFilter(channel->topic()).match(topic))
+@@ -122,6 +132,17 @@ void SensorHub::handleMessage(const QByteArray &payload, const QMqttTopicName &t
+     }
+ }
+ 
++void SensorHub::handleMotion(const QByteArray &payload)
++{
++    const QJsonObject obj = QJsonDocument::fromJson(payload).object();
++    if (obj.value(QStringLiteral("event")).toString() != QLatin1String("movement_detected"))
++        return;
++    ++m_motionCount;
++    m_lastMotion = QDateTime::currentDateTime();
++    emit motionChanged();
++    emit motionDetected(obj.value(QStringLiteral("confidence")).toDouble());
++}
++
+ void SensorHub::setStatus(const QString &status)
+ {
+     if (status == m_status)
+diff --git a/sensorhub.h b/sensorhub.h
+index eb0cb35..63b925c 100644
+--- a/sensorhub.h
++++ b/sensorhub.h
+@@ -2,6 +2,7 @@
+ 
+ #include "sensorchannel.h"
+ 
++#include <QDateTime>
+ #include <QObject>
+ #include <QVariantList>
+ #include <QtMqtt/QMqttClient>
+@@ -9,6 +10,7 @@
+ 
+ // Connects to an MQTT broker, subscribes to <baseTopic>/temperature, /humidity and /gyro
+ // and feeds the received data into one SensorChannel (last 1024 samples) per sensor.
++// <baseTopic>/motion carries events: each one is counted and announced with motionDetected().
+ class SensorHub : public QObject
+ {
+     Q_OBJECT
+@@ -20,6 +22,8 @@ class SensorHub : public QObject
+     Q_PROPERTY(bool connected READ isConnected NOTIFY connectedChanged)
+     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+     Q_PROPERTY(QVariantList channels READ channels CONSTANT)
++    Q_PROPERTY(int motionCount READ motionCount NOTIFY motionChanged)
++    Q_PROPERTY(QDateTime lastMotion READ lastMotion NOTIFY motionChanged)
+ 
+ public:
+     explicit SensorHub(QObject *parent = nullptr);
+@@ -36,6 +40,8 @@ public:
+     bool isConnected() const { return m_client.state() == QMqttClient::Connected; }
+     QString status() const { return m_status; }
+     QVariantList channels() const { return m_channelList; }
++    int motionCount() const { return m_motionCount; }
++    QDateTime lastMotion() const { return m_lastMotion; }
+ 
+     Q_INVOKABLE void connectToBroker();
+     Q_INVOKABLE void disconnectFromBroker();
+@@ -46,11 +52,15 @@ signals:
+     void baseTopicChanged();
+     void connectedChanged();
+     void statusChanged();
++    void motionChanged();
++    void motionDetected(double confidence);
+ 
+ private:
+     void applyTopics();
+     void subscribeAll();
+     void unsubscribeAll();
++    QString motionTopic() const { return m_baseTopic + QStringLiteral("/motion"); }
++    void handleMotion(const QByteArray &payload);
+     void handleMessage(const QByteArray &payload, const QMqttTopicName &topic);
+     void setStatus(const QString &status);
+ 
+@@ -59,5 +69,7 @@ private:
+     QVariantList m_channelList;
+     QList<QMqttSubscription *> m_subscriptions;
+     QString m_baseTopic = QStringLiteral("sensors");
++    int m_motionCount = 0;
++    QDateTime m_lastMotion;
+     QString m_status = QStringLiteral("Disconnected");
+ };
+diff --git a/tools/simulate_sensors.py b/tools/simulate_sensors.py
+index 7e42392..3f2264b 100644
+--- a/tools/simulate_sensors.py
++++ b/tools/simulate_sensors.py
+@@ -40,6 +40,8 @@ def main() -> None:
+         client.publish(f"{args.base}/temperature", f"{temperature:.2f}")
+         client.publish(f"{args.base}/humidity", json.dumps({"humidity": round(humidity, 2)}))
+         client.publish(f"{args.base}/gyro", json.dumps(gyro))
++        if random.random() < 0.05 / args.rate:  # about every 20 s
++            client.publish(f"{args.base}/motion", json.dumps({"event": "movement_detected", "confidence": 0.97}))
+         time.sleep(1.0 / args.rate)
+ 
+ 
