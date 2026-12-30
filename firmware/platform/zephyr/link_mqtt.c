@@ -1,6 +1,11 @@
-/* MQTT link: queues messages from the 100 Hz loop and sends them from its own thread. */
+/*
+ * MQTT link: takes messages from the 100 Hz loop and sends them from its own thread.
+ * Telemetry is sent once (QoS 0) and dropped when there is no connection. Movement events are kept until
+ * the broker confirms them (QoS 1), so one can arrive late or, rarely, twice with the same seq.
+ */
 #include <stdio.h>
 #include <string.h>
+#include <zephyr/app_version.h>
 #include <zephyr/drivers/hwinfo.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -9,9 +14,14 @@
 #include <zephyr/net/mqtt.h>
 #include <zephyr/net/socket.h>
 
+#include "node.h"
+#include "outbox.h"
 #include "platform.h"
 
 LOG_MODULE_REGISTER(link, LOG_LEVEL_INF);
+
+#define ACK_TIMEOUT_MS 10000
+#define WATCHDOG_MS    60000 /* longer than a failed name lookup and connection attempt */
 
 struct msg {
 	char topic[12];
@@ -20,12 +30,25 @@ struct msg {
 };
 
 K_MSGQ_DEFINE(queue, sizeof(struct msg), 8, 4);
+static K_SEM_DEFINE(wake, 0, 1); /* something to send */
+
+static struct outbox outbox;
+static struct k_spinlock outbox_lock;
+
+/* The event sent but not yet confirmed. Used by the link thread only. */
+static struct {
+	bool active;
+	uint32_t seq;
+	uint16_t message_id;
+	int64_t sent_ms;
+} inflight;
 
 static struct mqtt_client client;
 static struct sockaddr_storage broker;
 static struct node_settings cfg;
 static uint8_t rx_buf[256], tx_buf[256];
 static char client_id[24];
+static char status_topic[sizeof(cfg.topic) + sizeof("/status")];
 static volatile bool connected;
 static atomic_t restart;
 
@@ -55,7 +78,24 @@ int link_publish(void *ctx, const char *topic, const char *payload, size_t len)
 	while (k_msgq_put(&queue, &m, K_NO_WAIT) != 0) {
 		k_msgq_get(&queue, &dropped, K_NO_WAIT); /* full: newest data wins */
 	}
+	k_sem_give(&wake);
 	return 0;
+}
+
+void link_report(void *ctx, const struct motion_event *event)
+{
+	K_SPINLOCK(&outbox_lock) {
+		outbox_push(&outbox, event, k_uptime_get());
+	}
+	k_sem_give(&wake);
+}
+
+void link_backlog(int *waiting, uint32_t *dropped)
+{
+	K_SPINLOCK(&outbox_lock) {
+		*waiting = outbox.count;
+		*dropped = outbox.dropped;
+	}
 }
 
 static void on_event(struct mqtt_client *c, const struct mqtt_evt *e)
@@ -64,6 +104,12 @@ static void on_event(struct mqtt_client *c, const struct mqtt_evt *e)
 		connected = true;
 	} else if (e->type == MQTT_EVT_DISCONNECT) {
 		connected = false;
+	} else if (e->type == MQTT_EVT_PUBACK && e->result == 0 && inflight.active &&
+		   e->param.puback.message_id == inflight.message_id) {
+		inflight.active = false;
+		K_SPINLOCK(&outbox_lock) {
+			outbox_ack(&outbox, inflight.seq);
+		}
 	}
 }
 
@@ -93,6 +139,9 @@ static int wait_readable(int timeout_ms)
 
 static int link_open(void)
 {
+	/* The broker publishes this for us if we disappear. */
+	static struct mqtt_utf8 will_message = MQTT_UTF8_LITERAL("{\"online\":false}");
+	static struct mqtt_topic will_topic;
 	const struct zsock_timeval tv = {.tv_sec = 3};
 	const int one = 1;
 	int rc = resolve();
@@ -111,6 +160,13 @@ static int link_open(void)
 	client.tx_buf = tx_buf;
 	client.tx_buf_size = sizeof(tx_buf);
 	client.transport.type = MQTT_TRANSPORT_NON_SECURE;
+
+	will_topic.topic.utf8 = (uint8_t *)status_topic;
+	will_topic.topic.size = snprintf(status_topic, sizeof(status_topic), "%s/status", cfg.topic);
+	will_topic.qos = MQTT_QOS_1_AT_LEAST_ONCE;
+	client.will_topic = &will_topic;
+	client.will_message = &will_message;
+	client.will_retain = 1;
 
 	rc = mqtt_connect(&client);
 	if (rc) {
@@ -143,13 +199,65 @@ static int send_msg(const struct msg *m)
 	return mqtt_publish(&client, &p);
 }
 
-static void run_connected(void)
+static int send_online(void)
+{
+	char b[96];
+	struct mqtt_publish_param p = {.retain_flag = 1};
+
+	p.message.topic.topic.utf8 = (uint8_t *)status_topic;
+	p.message.topic.topic.size = strlen(status_topic);
+	p.message.payload.data = (uint8_t *)b;
+	p.message.payload.len = snprintf(b, sizeof(b), "{\"online\":true,\"firmware\":\"%s\",\"last_reset\":\"%s\"}",
+					 APP_VERSION_STRING, health_reset_reason());
+	return mqtt_publish(&client, &p);
+}
+
+/* Send the oldest undelivered event, one at a time. */
+static int send_event(void)
+{
+	char topic[sizeof(cfg.topic) + sizeof("/motion")];
+	char b[128];
+	struct mqtt_publish_param p = {0};
+	struct outbox_entry e;
+	bool found = false;
+	const int64_t now = k_uptime_get();
+
+	if (inflight.active) {
+		return now - inflight.sent_ms > ACK_TIMEOUT_MS ? -ETIMEDOUT : 0;
+	}
+	K_SPINLOCK(&outbox_lock) {
+		found = outbox_peek(&outbox, &e);
+	}
+	if (!found) {
+		return 0;
+	}
+	inflight.active = true;
+	inflight.seq = e.event.seq;
+	inflight.message_id = e.event.seq % UINT16_MAX + 1; /* 0 is not allowed */
+	inflight.sent_ms = now;
+
+	p.message_id = inflight.message_id;
+	p.message.topic.qos = MQTT_QOS_1_AT_LEAST_ONCE;
+	p.message.topic.topic.size = snprintf(topic, sizeof(topic), "%s/motion", cfg.topic);
+	p.message.topic.topic.utf8 = (uint8_t *)topic;
+	p.message.payload.data = (uint8_t *)b;
+	p.message.payload.len = node_format_motion(b, sizeof(b), &e.event, (uint32_t)MAX(now - e.time_ms, 0));
+	return mqtt_publish(&client, &p);
+}
+
+static void run_connected(int wdt)
 {
 	static struct msg m;
-	int rc = 0;
+	int rc;
+
+	inflight.active = false; /* unconfirmed on the last connection: send again */
+	rc = send_online();
 
 	while (connected && rc == 0 && !atomic_cas(&restart, 1, 0)) {
-		if (k_msgq_get(&queue, &m, K_MSEC(200)) == 0) {
+		health_alive(wdt);
+		k_sem_take(&wake, K_MSEC(200));
+		rc = send_event();
+		while (rc == 0 && k_msgq_get(&queue, &m, K_NO_WAIT) == 0) {
 			rc = send_msg(&m);
 		}
 		if (rc == 0 && wait_readable(0) > 0) {
@@ -169,9 +277,12 @@ static void run_connected(void)
 
 static void link_thread(void *a, void *b, void *c)
 {
+	const int wdt = health_watch(WATCHDOG_MS);
+
 	while (1) {
 		int rc;
 
+		health_alive(wdt);
 		atomic_clear(&restart);
 		settings_load_node(&cfg);
 		k_msgq_purge(&queue);
@@ -179,7 +290,7 @@ static void link_thread(void *a, void *b, void *c)
 		if (rc == 0) {
 			LOG_INF("connected to %s:%u as %s, publishing to %s/...", cfg.broker, cfg.port, client_id,
 				cfg.topic);
-			run_connected();
+			run_connected(wdt);
 		} else {
 			LOG_WRN("no connection to %s:%u (%d), retrying", cfg.broker, cfg.port, rc);
 		}
@@ -238,6 +349,7 @@ int link_init(void)
 		h = (h ^ id[i]) * 16777619u;
 	}
 	snprintf(client_id, sizeof(client_id), "imu-node-%08x", h);
+	outbox_init(&outbox);
 	ip_init();
 	k_thread_start(link_tid);
 	return 0;

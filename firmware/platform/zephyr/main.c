@@ -5,6 +5,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/shell/shell.h>
+#include <zephyr/app_version.h>
 
 #include "node.h"
 #include "platform.h"
@@ -39,7 +40,7 @@ static K_WORK_DELAYABLE_DEFINE(alert_off_work, alert_off);
 static void alert(void *ctx, float confidence)
 {
 	LOG_WRN("MOVEMENT DETECTED (%d%%)%s", (int)(confidence * 100),
-		link_connected() ? "" : " - not sent, no broker connection");
+		link_connected() ? "" : " - will be sent when the broker is back");
 	led(&led_alert, 1);
 	k_work_reschedule(&alert_off_work, K_SECONDS(1));
 }
@@ -50,6 +51,7 @@ int main(void)
 		.imu_read = sensors_imu_read,
 		.env_read = sensors_env_read,
 		.publish = link_publish,
+		.report = link_report,
 		.alert = alert,
 	};
 	static const struct node_config cfg = {
@@ -58,7 +60,10 @@ int main(void)
 		.stream_raw = IS_ENABLED(CONFIG_NODE_STREAM_RAW),
 	};
 	struct k_timer tick;
+	int wdt;
 
+	LOG_INF("motion node %s", APP_VERSION_STRING);
+	health_init();
 	if (led_link.port) {
 		gpio_pin_configure_dt(&led_link, GPIO_OUTPUT_INACTIVE);
 	}
@@ -71,6 +76,7 @@ int main(void)
 	link_init();
 	node_init(&node, &cfg, &ports);
 
+	wdt = health_watch(10000);
 	k_timer_init(&tick, NULL, NULL);
 	k_timer_start(&tick, K_MSEC(NODE_SAMPLE_PERIOD_MS), K_MSEC(NODE_SAMPLE_PERIOD_MS));
 	while (1) {
@@ -81,6 +87,7 @@ int main(void)
 		node_step(&node);
 		step_us_max = MAX(step_us_max, k_cyc_to_us_ceil32(k_cycle_get_32() - t0));
 		led(&led_link, link_connected());
+		health_alive(wdt);
 	}
 	return 0;
 }
@@ -90,13 +97,18 @@ int main(void)
 static int cmd_status(const struct shell *sh, size_t argc, char **argv)
 {
 	struct node_settings s;
+	uint32_t dropped;
+	int waiting;
 
 	settings_load_node(&s);
+	link_backlog(&waiting, &dropped);
+	shell_print(sh, "firmware    %s, last reset: %s", APP_VERSION_STRING, health_reset_reason());
 	shell_print(sh, "broker      %s:%u (%s)", s.broker, s.port, link_connected() ? "connected" : "NOT connected");
 	shell_print(sh, "base topic  %s", s.topic);
 	shell_print(sh, "samples     %u, IMU errors %u, temperature sensor errors %u, late %u", node.tick,
 		    node.imu_errors, node.env_errors, late);
 	shell_print(sh, "movements   %u, model output now %d%%", node.movements, (int)(node.last_confidence * 100));
+	shell_print(sh, "undelivered %d movements waiting, %u dropped", waiting, dropped);
 	shell_print(sh, "longest step %u us of %u", step_us_max, NODE_SAMPLE_PERIOD_MS * 1000);
 	return 0;
 }

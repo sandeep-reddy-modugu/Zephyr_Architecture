@@ -61,17 +61,20 @@ flowchart TB
         NODE["node.c<br/>when to sample, publish, alert"] --> DET["detector.c<br/>window, one event per movement"]
         DET --> FEAT["features.c"]
         DET --> MODEL["model.c + model_weights.h"]
+        OUT["outbox.c<br/>events until confirmed"]
     end
-    PORTS["ports.h<br/>imu_read, env_read, publish, alert"]
+    PORTS["ports.h<br/>imu_read, env_read, publish, report, alert"]
     subgraph platform["platform/zephyr"]
         MAIN["main.c"]
         SENS["sensors_zephyr.c or sensors_sim.c"]
         LINK["link_mqtt.c"]
         SET["settings.c"]
+        HEALTH["health.c<br/>watchdog"]
     end
     CFG["boards/*.conf and sensors/*.overlay<br/>configuration only"]
     NODE --> PORTS
     platform -->|implements| PORTS
+    LINK --> OUT
     CFG --> platform
 ```
 
@@ -87,13 +90,14 @@ flowchart TB
 
 ### 2.3 The contract
 
-The application reaches the outside world through four functions, collected in `struct node_ports`:
+The application reaches the outside world through five functions, collected in `struct node_ports`:
 
 | Function | Purpose | Requirements |
 |---|---|---|
 | `imu_read` | One IMU sample: acceleration in g, rotation in deg/s | returns 0, or a negative error |
 | `env_read` | Temperature in deg C and, if available, humidity in % | must return quickly |
-| `publish` | Send one message on a relative topic such as `gyro` | must not block |
+| `publish` | Send one telemetry message on a relative topic such as `gyro` | must not block; may lose messages |
+| `report` | Deliver one movement event | must not block; must keep the event until it is delivered (`outbox.h` does this) |
 | `alert` | Local signal such as an LED | optional, may be `NULL` |
 
 The platform calls `node_init()` once and then `node_step()` every 10 ms.
@@ -125,7 +129,8 @@ The platform calls `node_init()` once and then `node_step()` every 10 ms.
 └── prebuilt/                      ready-to-flash firmware
 ```
 
-These folders appear during setup and are not part of the repository:
+These folders appear during setup. `zephyr/` and `modules/` are Git submodules: the repository stores only which
+version to use. The others are not part of the repository.
 
 | Folder | Created by | Contents |
 |---|---|---|
@@ -389,10 +394,12 @@ while saving. Leave the serial program with Ctrl+].
 `node status` must report `connected`, and the green LED must be on:
 
 ```
+firmware    0.2.0, last reset: button
 broker      192.168.1.20:1883 (connected)
 base topic  sensors
 samples     1801, IMU errors 0, temperature sensor errors 0, late 0
 movements   1, model output now 0%
+undelivered 0 movements waiting, 0 dropped
 longest step ... us of 10000
 ```
 
@@ -483,8 +490,11 @@ both the node name and `reg` in `sensors/mpu6050_bme280.overlay`. Build with `-D
 | MQTT connection and sending | link thread, priority 7 | when messages arrive |
 | Serial commands | shell thread | on input |
 
-The sampling loop never waits for the network. It puts messages into a queue of eight, and the link thread sends
-them. If the queue is full, the oldest message is dropped.
+The sampling loop never waits for the network. It puts telemetry into a queue of eight, and the link thread sends
+it. If the queue is full, the oldest message is dropped. Movement events have their own store, so telemetry cannot push them out.
+
+A watchdog restarts the board if the sampling loop stops for 10 s or the link thread for 60 s. `node status` then shows
+`last reset: watchdog`.
 
 ### 10.2 Movement detection
 
@@ -510,8 +520,7 @@ them. If the queue is full, the oldest message is dropped.
 The node retries about every two seconds until the broker answers. The broker address may be an IP address or a host name
 that the network's DNS knows. Each board derives its MQTT client ID from its chip ID, so several nodes can share a broker.
 
-Messages are sent with QoS 0. While the broker is unreachable, nothing is stored: a movement still lights the
-LED and is written to the serial log, but is not sent later.
+While the broker is unreachable, telemetry is discarded. Movement events are kept and sent when it is back (14.1).
 
 ### 10.4 Stored settings
 
@@ -642,13 +651,13 @@ second, ±8 g and ±1000 deg/s to match the training data. Retrain after changin
 
 ### 12.3 Without Zephyr
 
-To use STM32Cube HAL, FreeRTOS or anything else, keep `firmware/core` unchanged, compile its four `.c` files, implement
-the four functions from section 2.3, and call `node_step()` every 10 ms:
+To use STM32Cube HAL, FreeRTOS or anything else, keep `firmware/core` unchanged, compile its five `.c` files, implement
+the five functions from section 2.3, and call `node_step()` every 10 ms:
 
 ```c
 static const struct node_ports ports = {
 	.imu_read = my_imu_read, .env_read = my_env_read,
-	.publish = my_publish, .alert = my_alert,
+	.publish = my_publish, .report = my_report, .alert = my_alert,
 };
 static const struct node_config cfg = {.gyro_every = 10, .env_every = 100};
 static struct node node;
@@ -666,9 +675,12 @@ Change `revision` in `firmware/west.yml`, then run:
 
 ```
 west update --narrow -o=--depth=1
+git add zephyr modules
 pip install -r zephyr/scripts/requirements-base.txt
 west sdk install -t arm-zephyr-eabi
 ```
+
+`git add` moves the submodules to the new versions. CI fails if they differ from `west.yml`.
 
 Read the migration guide for the new version in Zephyr's documentation, rebuild with `-p`, and repeat the check in section 8.3.
 
@@ -676,9 +688,11 @@ Read the migration guide for the new version in Zephyr's documentation, rebuild 
 
 | Test | Command | Checks |
 |---|---|---|
-| Application | `sh firmware/tests/run.sh` | detection, message formats, sensor failure; no board needed |
+| Application | `sh firmware/tests/run.sh` | detection, message formats, sensor failure, undelivered events; no board needed |
 | Model parity | `python ml/test_parity.py` | the C code gives the same results as Python |
-| Whole firmware on a PC (Linux) | see below | sampling, model, MQTT, reconnection, stored settings |
+| Whole firmware on a PC (Linux) | `bash firmware/tests/system.sh build/zephyr/zephyr.exe` | sampling, model, MQTT, a broker outage, online status |
+
+GitHub runs all three on each push, and builds every supported board and sensor set (`.github/workflows/ci.yml`).
 
 The first two need a C compiler available as `cc`; on Windows, use WSL. The parity test also needs `ml/requirements.txt`.
 
@@ -704,16 +718,23 @@ client ID and keep disconnecting each other.
 | `sensors/temperature` | `{"temperature":22.41}` in deg C | 1 Hz |
 | `sensors/humidity` | `{"humidity":45.10}` in % | 1 Hz |
 | `sensors/gyro` | `{"x":0.24,"y":1.97,"z":0.13}` in deg/s | 10 Hz |
-| `sensors/motion` | `{"event":"movement_detected","confidence":0.97}` | once per movement |
+| `sensors/motion` | `{"event":"movement_detected","confidence":0.97,"seq":3,"age_ms":12}` | once per movement |
+| `sensors/status` | `{"online":true,"firmware":"0.2.0","last_reset":"power"}` | on connecting; the broker sends `{"online":false}` when the node disappears |
 | `sensors/raw` | ten lines of `ax,ay,az,gx,gy,gz` in g and deg/s | 10 Hz, recorder firmware only |
 
-MQTT 3.1.1, QoS 0, not retained. For several nodes, give each its own base topic.
+MQTT 3.1.1. Telemetry is QoS 0 and not retained. `status` is retained.
+
+`motion` is QoS 1: the node keeps the last 32 events until the broker confirms them, but loses them on a reset. `seq` counts
+from 1 after each start, and `age_ms` is the time from the movement to sending. An event can, rarely, arrive twice with the same `seq`.
+The dashboard patch ignores `age_ms`, so it shows a late event as if it had just happened.
+
+For several nodes, give each its own base topic.
 
 ### 14.2 Serial commands
 
 | Command | Effect |
 |---|---|
-| `node status` | connection, sample and error counts, movements, model output, timing |
+| `node status` | firmware version, last reset, connection, undelivered events, sample and error counts, movements, model output, timing |
 | `node broker <address> [port]` | set and store the broker; port 1883 if omitted |
 | `node topic <base>` | set and store the base topic, for example `lab/node1` |
 | `help` | list all commands |
@@ -816,10 +837,11 @@ Pass them after `--` as `-D<option>=<value>`, or add them to a `.conf` file. Tex
 - [ ] MPU6050 and BME280 modules
 - [ ] Detection quality with real movements
 - [ ] Any STM32H7 board
+- [ ] Version 0.2.0 on any board: watchdog, late delivery of events, `status` topic
 
 **Known limits**
 
 - MQTT has no password or encryption.
-- Events that happen while the broker is unreachable are not sent later.
+- Undelivered events are lost on a reset or power failure.
 - Firmware updates need a USB connection.
 - The model was trained on synthetic data. Its result on synthetic tests says nothing about real accuracy.

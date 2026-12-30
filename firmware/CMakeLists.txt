@@ -20,6 +20,7 @@ add_library(core STATIC
   core/src/detector.c
   core/src/features.c
   core/src/model.c
+  core/src/outbox.c
 )
 target_include_directories(core PUBLIC core/include)
 target_link_libraries(core PRIVATE zephyr_interface)
@@ -29,6 +30,7 @@ target_sources(app PRIVATE
   platform/zephyr/main.c
   platform/zephyr/link_mqtt.c
   platform/zephyr/settings.c
+  platform/zephyr/health.c
 )
 if(CONFIG_NODE_SIM_SENSORS)
   target_sources(app PRIVATE platform/zephyr/sensors_sim.c)

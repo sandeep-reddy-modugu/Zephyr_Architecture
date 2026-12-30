@@ -16,7 +16,7 @@ Board: NUCLEO-F767ZI. Sensors: X-NUCLEO-IKS4A1 shield, or MPU6050 + BME280 modul
 | Sensor set | `firmware/sensors/<set>.overlay` | the parts and their wiring | you change a sensor |
 | Training | `ml` | Python | you retrain |
 
-`core` reaches the outside only through four functions: `imu_read`, `env_read`, `publish`, `alert`.
+`core` reaches the outside only through five functions: `imu_read`, `env_read`, `publish`, `report`, `alert`.
 
 **New microcontroller.** Pick any board Zephyr supports, add `boards/<board>.conf`, build with
 `-b <board>`. Example included: `nucleo_h743zi` (STM32H7). Boards without Ethernet need another
@@ -25,7 +25,7 @@ network driver configured there.
 **New sensor.** Copy a file in `sensors/`, name the part, and point the aliases `imu0` and `env0` at it.
 Any IMU and temperature sensor with a Zephyr driver works without C changes.
 
-**No Zephyr at all** (STM32Cube HAL + FreeRTOS, for example). Keep `core`, write the four functions, and
+**No Zephyr at all** (STM32Cube HAL + FreeRTOS, for example). Keep `core`, write the five functions, and
 call `node_step()` every 10 ms.
 
 ## 1. Try it today, without sensors
@@ -108,7 +108,8 @@ and rotation) feed a 16-8-1 network with 289 parameters. Features ignore how the
 gyro's offset. One movement gives one event; the next counts after 0.3 s of quiet.
 
 If you change `ml/features.py`, change `core/src/features.c` too and run `python ml/test_parity.py`.
-`sh firmware/tests/run.sh` tests the application on a PC.
+`sh firmware/tests/run.sh` tests the application on a PC. `.github/workflows/ci.yml` runs all tests and
+builds every supported combination on each push.
 
 ## MQTT
 
@@ -117,10 +118,11 @@ If you change `ml/features.py`, change `core/src/features.c` too and run `python
 | `sensors/temperature` | `{"temperature":22.41}` | 1 Hz |
 | `sensors/humidity` | `{"humidity":45.10}` | 1 Hz |
 | `sensors/gyro` | `{"x":0.24,"y":1.97,"z":0.13}` | 10 Hz |
-| `sensors/motion` | `{"event":"movement_detected","confidence":0.97}` | per movement |
+| `sensors/motion` | `{"event":"movement_detected","confidence":0.97,"seq":3,"age_ms":12}` | per movement |
+| `sensors/status` | `{"online":true,"firmware":"0.2.0","last_reset":"power"}` | on connecting; `{"online":false}` when lost |
 | `sensors/raw` | 10 lines of ax,ay,az,gx,gy,gz | 10 Hz, recorder only |
 
 Several nodes: give each its own base topic with `node topic lab/node1`, and enter the same in the dashboard.
 
 Limits: no password or encryption yet, so keep it on a trusted network. Movements that happen while
-the broker is unreachable light the LED but are not sent later.
+the broker is unreachable are kept (the last 32, until a reset) and sent later; `age_ms` says how long ago they happened.

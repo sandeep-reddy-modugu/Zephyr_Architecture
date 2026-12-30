@@ -29,3 +29,6 @@ void node_init(struct node *n, const struct node_config *cfg, const struct node_
 
 /* Call every NODE_SAMPLE_PERIOD_MS. */
 void node_step(struct node *n);
+
+/* Write the "motion" message for an event that happened age_ms ago. Returns its length. */
+int node_format_motion(char *b, size_t size, const struct motion_event *event, uint32_t age_ms);

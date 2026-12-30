@@ -70,6 +70,14 @@ static void stream_raw(struct node *n, const struct imu_sample *s)
 	}
 }
 
+int node_format_motion(char *b, size_t size, const struct motion_event *event, uint32_t age_ms)
+{
+	const int l = put(b, size, "{\"event\":\"movement_detected\",\"confidence\":", event->confidence, 2, "");
+
+	return l + snprintf(b + l, size - l, ",\"seq\":%lu,\"age_ms\":%lu}", (unsigned long)event->seq,
+			    (unsigned long)age_ms);
+}
+
 void node_step(struct node *n)
 {
 	struct imu_sample s;
@@ -82,12 +90,9 @@ void node_step(struct node *n)
 		n->raw_count = 0;
 	} else {
 		if (detector_push(&n->det, &s, &n->last_confidence)) {
-			char b[72];
-
 			n->movements++;
-			send(n, "motion", b,
-			     put(b, sizeof(b), "{\"event\":\"movement_detected\",\"confidence\":",
-				 n->last_confidence, 2, "}"));
+			n->ports->report(n->ports->ctx,
+					 &(struct motion_event){n->movements, n->last_confidence});
 			if (n->ports->alert) {
 				n->ports->alert(n->ports->ctx, n->last_confidence);
 			}

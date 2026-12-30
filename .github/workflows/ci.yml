@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core tests and model parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Application tests, with memory and undefined-behaviour checks
+        run: sh firmware/tests/run.sh
+        env:
+          CFLAGS: -g -fsanitize=address,undefined -fno-sanitize-recover=all
+      - run: pip install -r ml/requirements.txt
+      - name: C and Python give the same results
+        run: python ml/test_parity.py
+
+  firmware:
+    name: ${{ matrix.board }} / ${{ matrix.sensors }}${{ matrix.suffix }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {board: nucleo_f767zi, sensors: iks4a1}
+          - {board: nucleo_f767zi, sensors: iks4a1, suffix: " recorder", options: -DCONFIG_NODE_STREAM_RAW=y}
+          - {board: nucleo_f767zi, sensors: mpu6050_bme280}
+          - {board: nucleo_f767zi, sensors: sim}
+          - {board: nucleo_h743zi, sensors: iks4a1}
+          - {board: native_sim, sensors: sim}
+    steps:
+      # The submodules are not checked out: west fetches the same versions from firmware/west.yml.
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build gperf device-tree-compiler \
+            gcc-multilib g++-multilib mosquitto mosquitto-clients
+          sudo systemctl stop mosquitto
+          pip install west
+      - name: Fetch Zephyr
+        run: |
+          west init -l firmware
+          west update --narrow -o=--depth=1
+          pip install -r zephyr/scripts/requirements-base.txt
+      - name: Submodules and west.yml pin the same versions
+        run: |
+          for path in $(git config -f .gitmodules --get-regexp '\.path$' | cut -d' ' -f2); do
+            pinned=$(git ls-tree HEAD "$path" | awk '{print $3}')
+            fetched=$(git -C "$path" rev-parse HEAD)
+            if [ "$pinned" != "$fetched" ]; then
+              echo "::error::$path: submodule $pinned, west.yml $fetched. Run west update, then git add $path."
+              exit 1
+            fi
+          done
+      - name: Install the Arm compiler
+        if: matrix.board != 'native_sim'
+        run: west sdk install -t arm-zephyr-eabi
+      - name: Build
+        run: |
+          if [ "${{ matrix.board }}" = native_sim ]; then export ZEPHYR_TOOLCHAIN_VARIANT=host; fi
+          west build -p -b ${{ matrix.board }} firmware -- -DSENSORS=${{ matrix.sensors }} ${{ matrix.options }}
+      - name: Run the firmware against a real broker
+        if: matrix.board == 'native_sim'
+        run: bash firmware/tests/system.sh build/zephyr/zephyr.exe
