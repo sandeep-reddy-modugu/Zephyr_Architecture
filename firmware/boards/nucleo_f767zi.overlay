@@ -1,0 +1,17 @@
+/*
+ * Run from the chip's internal 16 MHz oscillator (HSI) instead of the 8 MHz clock that the ST-LINK
+ * supplies (HSE). Without that signal the board would hang at start, before printing anything.
+ * Speeds are unchanged: 16 MHz / 8 * 216 / 2 = 216 MHz, and 16 MHz / 8 * 216 / 9 = 48 MHz.
+ */
+&clk_hse {
+	status = "disabled";
+};
+
+&clk_hsi {
+	status = "okay";
+};
+
+&pll {
+	div-m = <8>;
+	clocks = <&clk_hsi>;
+};
